@@ -1,0 +1,49 @@
+﻿<Window x:Class="OTPwindow.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="OTP Verification"
+        WindowStyle="None"
+        AllowsTransparency="True"
+        Background="#99000000"
+        WindowState="Maximized"
+        Topmost="False"
+        ResizeMode="NoResize"
+        ShowInTaskbar="False">
+    <Grid>
+
+        <!-- LOGIN -->
+        <Grid x:Name="LoginPanel" Background="White">
+            <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center">
+                <TextBlock Text="Login" FontSize="28" HorizontalAlignment="Center" Margin="0,0,0,20"/>
+                <TextBlock Text="Username" Width="250"/>
+                <TextBox x:Name="UserBox" Width="250" FontSize="20"/>
+                <TextBlock Text="Windows Password" Width="250" Margin="0,10,0,0"/>
+                <PasswordBox x:Name="PassBox" Width="250" FontSize="20"/>
+                <TextBlock Text="Email (OTP yahan aayega)" Width="250" Margin="0,10,0,0"/>
+                <TextBox x:Name="EmailBox" Width="250" FontSize="20"/>
+                <Button Content="Login" FontSize="20" Width="250" Margin="0,20,0,0" Click="Login_Click"/>
+                <Button Content="Exit (testing)" FontSize="14" Width="250" Margin="0,10,0,0" Click="Exit_Click"/>
+                <TextBlock x:Name="LoginMessage" FontSize="16" Foreground="Red"
+                           HorizontalAlignment="Center" Margin="0,15,0,0"/>
+            </StackPanel>
+        </Grid>
+
+        <!-- OTP alert box -->
+        <Border x:Name="OtpPanel" Visibility="Collapsed" Background="White"
+                CornerRadius="10" Padding="30" Width="380" Height="340"
+                VerticalAlignment="Center" HorizontalAlignment="Center">
+            <StackPanel VerticalAlignment="Center">
+                <TextBlock Text="OTP likho" FontSize="24" HorizontalAlignment="Center" Margin="0,0,0,10"/>
+                <TextBlock Text="Aapki email par OTP bheja gaya hai" FontSize="13"
+                           HorizontalAlignment="Center" Margin="0,0,0,15"/>
+                <TextBox x:Name="OtpBox" Width="200" FontSize="28" MaxLength="6"
+                         HorizontalContentAlignment="Center"/>
+                <Button Content="Submit" FontSize="20" Width="200" Margin="0,15,0,0" Click="Submit_Click"/>
+                <Button Content="Exit (testing)" FontSize="14" Width="200" Margin="0,10,0,0" Click="Exit_Click"/>
+                <TextBlock x:Name="MessageText" FontSize="16" Foreground="Red"
+                           HorizontalAlignment="Center" Margin="0,10,0,0"/>
+            </StackPanel>
+        </Border>
+
+    </Grid>
+</Window>

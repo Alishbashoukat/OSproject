@@ -1,0 +1,193 @@
+﻿<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>Login</title>
+    <style>
+        :root {
+            --bg: #0f1b22;
+            --card: #f3efe6;
+            --ink: #10202a;
+            --mut: #5d6c75;
+            --err: #b3372b;
+            --ok: #2e7d4f
+        }
+
+        * {
+            box-sizing: border-box
+        }
+
+        body {
+            margin: 0;
+            min-height: 100vh;
+            display: grid;
+            place-items: center;
+            background: var(--bg);
+            font-family: system-ui,"Segoe UI",Arial,sans-serif;
+            color: var(--ink)
+        }
+
+        .card {
+            background: var(--card);
+            width: min(400px,92vw);
+            padding: 30px;
+            border-radius: 18px
+        }
+
+        h1 {
+            margin: 0 0 4px;
+            font-size: 24px
+        }
+
+        p.sub {
+            margin: 0 0 20px;
+            color: var(--mut)
+        }
+
+        label {
+            display: block;
+            font-size: 13px;
+            color: var(--mut);
+            margin: 12px 0 4px
+        }
+
+        input {
+            width: 100%;
+            padding: 12px;
+            font-size: 16px;
+            border: 1px solid #cfc8b8;
+            border-radius: 10px;
+            background: #fff
+        }
+
+        .row {
+            display: flex;
+            gap: 8px
+        }
+
+            .row button {
+                width: auto;
+                padding: 0 14px
+            }
+
+        button {
+            width: 100%;
+            padding: 13px;
+            font-size: 16px;
+            border: 0;
+            border-radius: 10px;
+            cursor: pointer;
+            background: var(--ink);
+            color: #fff;
+            margin-top: 14px
+        }
+
+            button.ghost {
+                background: transparent;
+                color: var(--ink);
+                border: 1px solid var(--ink)
+            }
+
+        #msg {
+            min-height: 22px;
+            margin-top: 12px
+        }
+
+        #link {
+            display: none;
+            margin-top: 12px;
+            padding: 10px;
+            background: #fff;
+            border-radius: 10px;
+            word-break: break-all;
+            font-size: 14px
+        }
+    </style>
+</head>
+<body>
+    <div class="card">
+        <h1>Unlock</h1>
+        <p class="sub">Enter your password, then the OTP will arrive by email.</p>
+
+        <label for="user">Username</label>
+        <input id="user" autocomplete="off">
+
+        <label for="pwd">Password</label>
+        <div class="row">
+            <input id="pwd" type="password" autocomplete="off">
+            <button id="toggle" class="ghost" style="margin-top:0">Show</button>
+        </div>
+
+        <button id="login">Unlock</button>
+        <button id="phone" class="ghost">Enter password from phone</button>
+        <div id="link"></div>
+        <div id="msg"></div>
+    </div>
+
+    <script>
+// @ts-nocheck
+function el(id) { return document.getElementById(id); }
+
+function show(text, ok) {
+                  el("msg").textContent = text;
+                  el("msg").style.color = ok ? "var(--ok)" : "var(--err)";
+}
+
+async function post(url, body) {
+                  const r = await fetch(url, {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify(body || {})
+                  });
+                  return r.json();
+}
+
+fetch("/api/user").then(r => r.json()).then(u => { el("user").value = u.name; });
+
+el("toggle").onclick = () => {
+                  const p = el("pwd"), hide = p.type === "password";
+                  p.type = hide ? "text" : "password";
+                  el("toggle").textContent = hide ? "Hide" : "Show";
+};
+
+async function login() {
+                  show("", true);
+                  el("login").disabled = true;
+                  try {
+                    const d = await post("/api/login", { username: el("user").value, password: el("pwd").value });
+                    show(d.message, d.success);
+                    if (!d.success) el("pwd").select();
+                  } catch {
+                    show("Could not connect to the server.", false);
+                  }
+                  el("login").disabled = false;
+}
+el("login").onclick = login;
+el("pwd").addEventListener("keydown", e => { if (e.key === "Enter") login(); });
+
+el("phone").onclick = async () => {
+                  try {
+                    const d = await post("/api/phone/start");
+                    if (d.success) {
+                      el("link").style.display = "block";
+                      el("link").textContent = d.url;
+                      show("Open this link in Chrome on your phone (same WiFi). It is valid for 5 minutes.", true);
+                    } else {
+                      show(d.message, false);
+                    }
+                  } catch {
+                    show("Could not connect to the server.", false);
+                  }
+};
+
+setInterval(async () => {
+                  try {
+                    const s = await (await fetch("/api/status")).json();
+                    if (s.stage === "OtpPending") show("Password is correct. Enter the OTP in the desktop popup.", true);
+                    else if (s.stage === "Unlocked") show("Unlocked.", true);
+                  } catch {}
+}, 1000);
+    </script>
+</body>
+</html>

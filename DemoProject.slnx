@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="../OTPwindow/OTPwindow.csproj" Id="a4146ab9-04ce-45ce-8029-e7b3bcf52159" />
+  <Project Path="DemoProject/DemoProject.csproj" />
+</Solution>
