@@ -3,13 +3,13 @@ using System.Net;
 using System.Net.Mail;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
-using System.Runtime.InteropServices;
+using System.Runtime.InteropServices;   
 using System.Security.Cryptography;
 
 var builder = WebApplication.CreateBuilder(args);
 builder.WebHost.UseUrls("http://0.0.0.0:5000");
 var app = builder.Build();
-// Requests from any device other than the laptop get the phone page
+
 app.Use(async (ctx, next) =>
 {
     if (!IsLocal(ctx) && (ctx.Request.Path == "/" || ctx.Request.Path == "/index.html"))
@@ -21,7 +21,7 @@ app.UseStaticFiles();
 
 var cfg = app.Configuration;
 var gate = new object();
-string stage = "Locked";               // Locked, OtpPending, Unlocked
+string stage = "Locked";               
 string otp = "";
 DateTime otpExpiry = DateTime.MinValue;
 int otpFails = 0;
@@ -37,23 +37,38 @@ string sessionUser = "";
 string sessionMethod = "";
 bool accessGranted = false;
 var logGate = new object();
-string logPath = Path.Combine(app.Environment.ContentRootPath, "login_log.txt");
+//login log.txt 
+string logPath = OperatingSystem.IsLinux()
+    ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "oslock-logs", "login_log.txt")
+    : Path.Combine(app.Environment.ContentRootPath, "login_log.txt");
+
+// Linux only
+bool lockMode = cfg.GetValue<bool>("LockMode", true);
+Process? kiosk = null;
+System.Threading.Timer? watchdog = null;
+DateTime lastKioskStart = DateTime.MinValue;
+bool shuttingDown = false;
 
 bool IsLocal(HttpContext c) =>
     c.Connection.RemoteIpAddress is { } ip && IPAddress.IsLoopback(ip);
 
-// Appends one line to login_log.txt
 void Log(string ev, string details = "")
 {
     try
     {
         string line = $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] SESSION={sessionId} USER={sessionUser} EVENT={ev} {details}".TrimEnd();
-        lock (logGate) File.AppendAllText(logPath, line + Environment.NewLine);
+        lock (logGate)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(logPath)!);
+            File.AppendAllText(logPath, line + Environment.NewLine);
+        }
     }
-    catch { /* login must keep working even if logging fails */ }
+    catch (Exception ex)
+    {
+        Console.WriteLine($"[LOG ERROR] Could not write to {logPath}: {ex.Message}");
+    }
 }
 
-// Logout: write to the log and lock again
 void Logout(string reason)
 {
     bool was;
@@ -66,22 +81,44 @@ string? GetLanIp()
     foreach (var n in NetworkInterface.GetAllNetworkInterfaces())
     {
         if (n.OperationalStatus != OperationalStatus.Up) continue;
-        if (n.NetworkInterfaceType is NetworkInterfaceType.Loopback or NetworkInterfaceType.Tunnel) continue;
+
+        if (n.NetworkInterfaceType is NetworkInterfaceType.Loopback
+            or NetworkInterfaceType.Tunnel) continue;
+
         var p = n.GetIPProperties();
+
         if (p.GatewayAddresses.Count == 0) continue;
+
         foreach (var a in p.UnicastAddresses)
-            if (a.Address.AddressFamily == AddressFamily.InterNetwork)
-                return a.Address.ToString();
+        {
+            if (a.Address.AddressFamily != AddressFamily.InterNetwork)
+                continue;
+
+            string ip = a.Address.ToString();
+
+            // Skip VirtualBox NAT network
+            if (ip.StartsWith("10.0.2."))
+                continue;
+
+            return ip;
+        }
     }
+
     return null;
 }
 
+
 bool CheckPassword(string user, string pass)
 {
-    if (string.IsNullOrEmpty(pass) || !OperatingSystem.IsWindows()) return false;
-    bool ok = WinAuth.LogonUser(user, Environment.MachineName, pass, 3, 0, out var h);
-    if (ok) WinAuth.CloseHandle(h);
-    return ok;
+    if (string.IsNullOrEmpty(pass)) return false;
+    if (OperatingSystem.IsWindows())
+    {
+        bool ok = WinAuth.LogonUser(user, Environment.MachineName, pass, 3, 0, out var h);
+        if (ok) WinAuth.CloseHandle(h);
+        return ok;
+    }
+    if (OperatingSystem.IsLinux()) return PamAuth.Check(user, pass);
+    return false;
 }
 
 async Task<Result> SendNewOtp()
@@ -183,7 +220,103 @@ Result VerifyOtp(string? code, string via)
     }
 }
 
+// ================= Linux only: kiosk browser =================
+
+int RunTool(string file, params string[] args)
+{
+    try
+    {
+        var psi = new ProcessStartInfo(file) { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true };
+        foreach (var a in args) psi.ArgumentList.Add(a);
+        using var pr = Process.Start(psi)!;
+        pr.WaitForExit(3000);
+        return pr.HasExited ? pr.ExitCode : -1;
+    }
+    catch { return -1; }
+}
+
+string? FindBrowser(out bool isFirefox)
+{
+    isFirefox = false;
+    string[] names = { "chromium", "chromium-browser", "google-chrome", "google-chrome-stable", "microsoft-edge", "firefox" };
+    var dirs = (Environment.GetEnvironmentVariable("PATH") ?? "").Split(':', StringSplitOptions.RemoveEmptyEntries);
+    foreach (var n in names)
+        foreach (var d in dirs)
+        {
+            string full = Path.Combine(d, n);
+            if (File.Exists(full)) { isFirefox = n == "firefox"; return full; }
+        }
+    return null;
+}
+
+bool IsKioskRunning() => RunTool("pgrep", "-f", "oslock-profile") == 0;
+
+void StartKiosk()
+{
+    try
+    {
+        lastKioskStart = DateTime.UtcNow;
+        string? exe = FindBrowser(out bool ff);
+        if (exe == null) { Console.WriteLine("[KIOSK] No browser found. Install Chromium or Firefox."); return; }
+
+        // A non-hidden folder: snap versions of Chromium/Firefox cannot write to hidden folders
+        string profile = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "oslock-profile");
+        Directory.CreateDirectory(profile);
+
+        var psi = new ProcessStartInfo(exe) { UseShellExecute = false };
+        if (ff)
+        {
+            if (lockMode) psi.ArgumentList.Add("--kiosk");
+            psi.ArgumentList.Add("--no-remote");
+            psi.ArgumentList.Add("--profile");
+            psi.ArgumentList.Add(profile);
+        }
+        else
+        {
+            psi.ArgumentList.Add(lockMode ? "--kiosk" : "--start-maximized");
+            psi.ArgumentList.Add($"--user-data-dir={profile}");
+            psi.ArgumentList.Add("--no-first-run");
+            psi.ArgumentList.Add("--no-default-browser-check");
+            psi.ArgumentList.Add("--disable-session-crashed-bubble");
+        }
+        psi.ArgumentList.Add("http://localhost:5000/");
+        kiosk = Process.Start(psi);
+        Console.WriteLine($"[KIOSK] Lock screen started: {exe}");
+    }
+    catch (Exception ex) { Console.WriteLine($"[KIOSK ERROR] {ex.Message}"); }
+}
+
+void StopKiosk()
+{
+    try { if (kiosk != null && !kiosk.HasExited) kiosk.Kill(true); } catch { }
+    kiosk = null;
+    RunTool("pkill", "-f", "oslock-profile");   // also close child processes of wrapper scripts
+}
+
+// After a correct OTP on Linux, close the kiosk browser so the desktop is visible
+Result AfterVerify(Result r)
+{
+    if (r.success && OperatingSystem.IsLinux())
+        _ = Task.Delay(800).ContinueWith(_ => StopKiosk());
+    return r;
+}
+
+// If someone closes the kiosk (for example Alt+F4) before the OTP is correct, open it again
+void KioskWatchdog()
+{
+    try
+    {
+        if (shuttingDown || !lockMode) return;
+        string st; lock (gate) { st = stage; }
+        if (st == "Unlocked") return;
+        if ((DateTime.UtcNow - lastKioskStart).TotalSeconds < 4) return;
+        if (!IsKioskRunning()) StartKiosk();
+    }
+    catch { }
+}
+
 app.MapGet("/api/user", () => new { name = Environment.UserName });
+app.MapGet("/api/platform", () => new { kiosk = OperatingSystem.IsLinux() });
 app.MapGet("/api/status", () => { lock (gate) { return new { stage }; } });
 
 // Flow 1: password on the laptop
@@ -226,7 +359,7 @@ app.MapPost("/api/phone/login", async (HttpContext c, PhoneBody b) =>
 app.MapPost("/api/otp/verify", (HttpContext c, CodeBody b) =>
 {
     if (!IsLocal(c)) return Results.Json(new Result(false, "This route is for the laptop only."), statusCode: 403);
-    return Results.Json(VerifyOtp(b.code, "Laptop popup"));
+    return Results.Json(AfterVerify(VerifyOtp(b.code, "Laptop popup")));
 });
 
 // OTP from the phone (only the phone whose link is still valid)
@@ -237,7 +370,7 @@ app.MapPost("/api/phone/otp", (PhoneOtpBody b) =>
         if (phoneToken == "" || b.token != phoneToken || DateTime.UtcNow > tokenExpiry)
             return Results.Json(new Result(false, "The link has expired. Generate a new link on the laptop."));
     }
-    return Results.Json(VerifyOtp(b.code, "Phone page"));
+    return Results.Json(AfterVerify(VerifyOtp(b.code, "Phone page")));
 });
 
 app.MapPost("/api/otp/resend", async (HttpContext c) =>
@@ -262,9 +395,13 @@ app.MapPost("/api/logout", (HttpContext c, string? reason) =>
 });
 app.Lifetime.ApplicationStopping.Register(() =>
 {
+    shuttingDown = true;
+    watchdog?.Dispose();
     Logout("Server stopped");
+    if (OperatingSystem.IsLinux()) StopKiosk();
     // Also close the OTP popup app
-    try { foreach (var pr in Process.GetProcessesByName("OTPwindow")) pr.Kill(); } catch { }
+    if (OperatingSystem.IsWindows())
+        try { foreach (var pr in Process.GetProcessesByName("OTPwindow")) pr.Kill(); } catch { }
 });
 
 // Starts the OTP popup app (OTPwindow.exe) automatically so it does not need to be launched separately
@@ -295,8 +432,20 @@ void StartPopup()
     catch (Exception ex) { Console.WriteLine($"[POPUP ERROR] {ex.Message}"); }
 }
 
-// The lock window opens as soon as the server starts (login now happens in it, not in the browser)
-app.Lifetime.ApplicationStarted.Register(() => StartPopup());
+// The lock screen opens as soon as the server starts.
+// Windows: the OTPwindow app (login happens in it). Linux: a kiosk browser.
+app.Lifetime.ApplicationStarted.Register(() =>
+{
+    Console.WriteLine($"[LOG] Log file: {logPath}");
+    if (OperatingSystem.IsLinux())
+    {
+        Log("SERVER_STARTED", $"OS={RuntimeInformation.OSDescription} LOCKMODE={lockMode}");
+        StartKiosk();
+        if (lockMode) watchdog = new System.Threading.Timer(_ => KioskWatchdog(), null, 3000, 2000);
+        return;
+    }
+    StartPopup();
+});
 
 app.Run();
 
@@ -314,4 +463,78 @@ static class WinAuth
 
     [DllImport("kernel32.dll", SetLastError = true)]
     public static extern bool CloseHandle(IntPtr handle);
+}
+
+// Linux only: the real Linux password is checked with PAM (libpam, the system's own login library)
+#pragma warning disable CS0649, CS0169   // the PAM structs are only filled by native code
+static class PamAuth
+{
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PamMessage { public int MsgStyle; public IntPtr Msg; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PamResponse { public IntPtr Resp; public int RespRetcode; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PamConv { public IntPtr Conv; public IntPtr AppData; }
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate int ConvDelegate(int numMsg, IntPtr msg, IntPtr resp, IntPtr appData);
+
+    [DllImport("libpam.so.0")]
+    private static extern int pam_start(string service, string user, ref PamConv conv, out IntPtr handle);
+    [DllImport("libpam.so.0")]
+    private static extern int pam_authenticate(IntPtr handle, int flags);
+    [DllImport("libpam.so.0")]
+    private static extern int pam_end(IntPtr handle, int status);
+    [DllImport("libc.so.6")]
+    private static extern IntPtr calloc(UIntPtr count, UIntPtr size);
+    [DllImport("libc.so.6", EntryPoint = "strdup")]
+    private static extern IntPtr StrDup([MarshalAs(UnmanagedType.LPUTF8Str)] string s);
+
+    [ThreadStatic] private static string? _password;
+    private static readonly ConvDelegate ConvFn = Conversation;
+
+    // PAM asks for a password; we answer with the one the user typed
+    private static int Conversation(int numMsg, IntPtr msg, IntPtr resp, IntPtr appData)
+    {
+        const int PAM_CONV_ERR = 19;
+        if (numMsg <= 0) return PAM_CONV_ERR;
+
+        int respSize = Marshal.SizeOf<PamResponse>();
+        IntPtr arr = calloc((UIntPtr)(uint)numMsg, (UIntPtr)(uint)respSize);
+        if (arr == IntPtr.Zero) return PAM_CONV_ERR;
+
+        for (int i = 0; i < numMsg; i++)
+        {
+            IntPtr msgPtr = Marshal.ReadIntPtr(msg, i * IntPtr.Size);
+            var m = Marshal.PtrToStructure<PamMessage>(msgPtr);
+            if (m.MsgStyle == 1 || m.MsgStyle == 2)            // password / text prompt
+                Marshal.WriteIntPtr(arr, i * respSize, StrDup(_password ?? ""));
+        }
+        Marshal.WriteIntPtr(resp, arr);
+        return 0;
+    }
+
+    public static bool Check(string user, string password)
+    {
+        _password = password;
+        IntPtr handle = IntPtr.Zero;
+        try
+        {
+            var conv = new PamConv { Conv = Marshal.GetFunctionPointerForDelegate(ConvFn), AppData = IntPtr.Zero };
+            if (pam_start("login", user, ref conv, out handle) != 0) return false;
+            return pam_authenticate(handle, 0) == 0;
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[PAM ERROR] {ex.Message}");
+            return false;
+        }
+        finally
+        {
+            if (handle != IntPtr.Zero) pam_end(handle, 0);
+            _password = null;
+        }
+    }
 }

@@ -144,6 +144,8 @@ async function post(url, body) {
 }
 
 fetch("/api/user").then(r => r.json()).then(u => { el("user").value = u.name; });
+let kiosk = false;
+fetch("/api/platform").then(r => r.json()).then(p => { kiosk = p.kiosk; });
 
 el("toggle").onclick = () => {
                   const p = el("pwd"), hide = p.type === "password";
@@ -184,8 +186,7 @@ el("phone").onclick = async () => {
 setInterval(async () => {
                   try {
                     const s = await (await fetch("/api/status")).json();
-                    if (s.stage === "OtpPending") show("Password is correct. Enter the OTP in the desktop popup.", true);
-                    else if (s.stage === "Unlocked") show("Unlocked.", true);
+                      if (s.stage === "OtpPending") { if (kiosk) location.href = "/otp.html"; else show("Password is correct. Enter the OTP in the desktop popup.", true); }                    else if (s.stage === "Unlocked") show("Unlocked.", true);
                   } catch {}
 }, 1000);
     </script>

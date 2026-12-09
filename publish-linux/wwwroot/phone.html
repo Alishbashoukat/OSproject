@@ -1,0 +1,177 @@
+﻿<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Phone Login</title>
+    <style>
+        :root {
+            --bg: #0d1a22;
+            --card: #f3efe6;
+            --ink: #10202a;
+            --muted: #5d6c75;
+            --accent: #e0a63a;
+            --error: #b3372b;
+            --line: #cfc8b8;
+        }
+
+        * {
+            box-sizing: border-box;
+            margin: 0;
+        }
+
+        body {
+            min-height: 100vh;
+            display: grid;
+            place-items: center;
+            padding: 20px;
+            font-family: "Segoe UI", system-ui, sans-serif;
+            background: var(--bg);
+            color: var(--ink);
+        }
+
+        .card {
+            width: min(400px, 100%);
+            background: var(--card);
+            border-radius: 18px;
+            padding: 30px 26px;
+        }
+
+        h1 {
+            font-size: 22px;
+        }
+
+        .sub {
+            margin: 6px 0 20px;
+            color: var(--muted);
+            font-size: 14px;
+        }
+
+        label {
+            display: block;
+            font-size: 13px;
+            font-weight: 600;
+            margin-bottom: 6px;
+        }
+
+        input {
+            width: 100%;
+            padding: 14px;
+            font-size: 16px;
+            border: 1.5px solid var(--line);
+            border-radius: 10px;
+            background: #fff;
+            color: var(--ink);
+        }
+
+            input:focus {
+                outline: 3px solid rgba(224,166,58,.45);
+                border-color: var(--accent);
+            }
+
+        .code {
+            text-align: center;
+            letter-spacing: .4em;
+            font-size: 24px;
+        }
+
+        .msg {
+            min-height: 22px;
+            margin: 10px 0 8px;
+            font-size: 14px;
+            color: var(--error);
+        }
+
+            .msg.ok {
+                color: #2f7a46;
+            }
+
+        button {
+            width: 100%;
+            padding: 14px;
+            font-size: 16px;
+            font-weight: 600;
+            border: 0;
+            border-radius: 10px;
+            background: var(--ink);
+            color: #fff;
+            cursor: pointer;
+        }
+
+            button:disabled {
+                opacity: .6;
+            }
+    </style>
+</head>
+<body>
+    <div class="card">
+        <h1 id="title">Laptop password</h1>
+        <p class="sub" id="sub">Enter your password here. It will be checked on the laptop.</p>
+
+        <div id="step1">
+            <div id="codeBox" hidden>
+                <label for="code">Code (shown on the laptop screen)</label>
+                <input id="code" inputmode="numeric" maxlength="6" autocomplete="off" style="margin-bottom:12px">
+            </div>
+            <label for="pwd">Password</label>
+            <input id="pwd" type="password" autocomplete="off">
+            <div class="msg" id="msg1" role="alert"></div>
+            <button id="go1">Next</button>
+        </div>
+
+        <div id="step2" hidden>
+            <label for="otp">OTP code</label>
+            <input id="otp" class="code" inputmode="numeric" maxlength="6" autocomplete="off">
+            <div class="msg" id="msg2" role="alert"></div>
+            <button id="go2">Submit</button>
+        </div>
+    </div>
+    <script>
+                  // @ts-nocheck
+                  function el(id) { return document.getElementById(id); }
+                  let token = new URLSearchParams(location.search).get("t") || "";
+                  if (!token) el("codeBox").hidden = false;
+
+                  async function post(url, body) {
+                    const res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+                    return res.json();
+                  }
+
+                  async function sendPassword() {
+                    el("msg1").className = "msg"; el("msg1").textContent = "";
+                    el("go1").disabled = true;
+                    try {
+                      const useToken = token || el("code").value.trim();
+                      const d = await post("/api/phone/login", { token: useToken, password: el("pwd").value });
+                      if (d.success) {
+                        token = useToken;
+                        el("step1").hidden = true; el("step2").hidden = false;
+                        el("title").textContent = "Enter OTP";
+                        el("sub").textContent = "The OTP has been sent to your email. Enter the code here.";
+                        el("otp").focus();
+                      } else el("msg1").textContent = d.message;
+                    } catch { el("msg1").textContent = "Could not connect to the laptop."; }
+                    el("go1").disabled = false;
+                  }
+
+                  async function sendOtp() {
+                    el("msg2").className = "msg"; el("msg2").textContent = "";
+                    el("go2").disabled = true;
+                    try {
+                      const d = await post("/api/phone/otp", { token: token, code: el("otp").value });
+                      if (d.success) {
+                        el("step2").hidden = true;
+                        el("title").textContent = "Unlocked";
+                        el("sub").textContent = "The laptop has been unlocked.";
+                      } else el("msg2").textContent = d.message;
+                    } catch { el("msg2").textContent = "Could not connect to the laptop."; }
+                    el("go2").disabled = false;
+                  }
+
+                  el("go1").onclick = sendPassword;
+                  el("go2").onclick = sendOtp;
+                  el("pwd").addEventListener("keydown", e => { if (e.key === "Enter") sendPassword(); });
+                  el("otp").addEventListener("keydown", e => { if (e.key === "Enter") sendOtp(); });
+    </script>
+</body>
+</html>
