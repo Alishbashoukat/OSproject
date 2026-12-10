@@ -3,8 +3,9 @@ using System.Net;
 using System.Net.Mail;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
-using System.Runtime.InteropServices;   
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using System.Text.Json;
 
 var builder = WebApplication.CreateBuilder(args);
 builder.WebHost.UseUrls("http://0.0.0.0:5000");
@@ -21,7 +22,7 @@ app.UseStaticFiles();
 
 var cfg = app.Configuration;
 var gate = new object();
-string stage = "Locked";               
+string stage = "Locked";
 string otp = "";
 DateTime otpExpiry = DateTime.MinValue;
 int otpFails = 0;
@@ -48,6 +49,10 @@ Process? kiosk = null;
 System.Threading.Timer? watchdog = null;
 DateTime lastKioskStart = DateTime.MinValue;
 bool shuttingDown = false;
+// Linux (GNOME) only, optional: switch off Alt+Tab, Super, Ctrl+Alt+T... while locked. Off unless BlockShortcuts=true.
+bool blockShortcuts = cfg.GetValue<bool>("BlockShortcuts", false);
+bool shortcutsBlocked = false;
+string shortcutBackupPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "oslock-logs", "shortcuts_backup.json");
 
 bool IsLocal(HttpContext c) =>
     c.Connection.RemoteIpAddress is { } ip && IPAddress.IsLoopback(ip);
@@ -256,6 +261,7 @@ void StartKiosk()
     try
     {
         lastKioskStart = DateTime.UtcNow;
+        if (blockShortcuts && lockMode) _ = Task.Run(BlockShortcuts);
         string? exe = FindBrowser(out bool ff);
         if (exe == null) { Console.WriteLine("[KIOSK] No browser found. Install Chromium or Firefox."); return; }
 
@@ -297,7 +303,7 @@ void StopKiosk()
 Result AfterVerify(Result r)
 {
     if (r.success && OperatingSystem.IsLinux())
-        _ = Task.Delay(800).ContinueWith(_ => StopKiosk());
+        _ = Task.Delay(800).ContinueWith(_ => { StopKiosk(); RestoreShortcuts(); });
     return r;
 }
 
@@ -309,10 +315,88 @@ void KioskWatchdog()
         if (shuttingDown || !lockMode) return;
         string st; lock (gate) { st = stage; }
         if (st == "Unlocked") return;
-        if ((DateTime.UtcNow - lastKioskStart).TotalSeconds < 4) return;
+        if ((DateTime.UtcNow - lastKioskStart).TotalSeconds < 2) return;
         if (!IsKioskRunning()) StartKiosk();
     }
     catch { }
+}
+
+// ---- GNOME shortcut blocking (uses the "gsettings" tool that comes with Ubuntu) ----
+
+string? RunToolOut(string file, params string[] args)
+{
+    try
+    {
+        var psi = new ProcessStartInfo(file) { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true };
+        foreach (var a in args) psi.ArgumentList.Add(a);
+        using var pr = Process.Start(psi)!;
+        string o = pr.StandardOutput.ReadToEnd();
+        pr.WaitForExit(3000);
+        return pr.ExitCode == 0 ? o : null;
+    }
+    catch { return null; }
+}
+
+List<(string schema, string key)> ShortcutKeys()
+{
+    var l = new List<(string, string)>();
+    foreach (var k in new[] { "switch-applications", "switch-applications-backward", "switch-windows", "switch-windows-backward",
+                              "switch-group", "switch-group-backward", "close", "minimize", "show-desktop", "panel-main-menu",
+                              "panel-run-dialog", "switch-to-workspace-left", "switch-to-workspace-right",
+                              "switch-to-workspace-up", "switch-to-workspace-down" })
+        l.Add(("org.gnome.desktop.wm.keybindings", k));
+    l.Add(("org.gnome.mutter", "overlay-key"));                                   // Super key alone
+    foreach (var k in new[] { "toggle-overview", "toggle-application-view" })
+        l.Add(("org.gnome.shell.keybindings", k));
+    for (int i = 1; i <= 9; i++) l.Add(("org.gnome.shell.keybindings", $"switch-to-application-{i}"));
+    foreach (var k in new[] { "terminal", "logout", "home", "www", "help", "search" })   // Ctrl+Alt+T, Ctrl+Alt+Del...
+        l.Add(("org.gnome.settings-daemon.plugins.media-keys", k));
+    return l;
+}
+
+void BlockShortcuts()
+{
+    try
+    {
+        if (!OperatingSystem.IsLinux() || shortcutsBlocked) return;
+        var saved = new Dictionary<string, string>();
+        foreach (var (schema, key) in ShortcutKeys())
+        {
+            string? val = RunToolOut("gsettings", "get", schema, key);
+            if (val != null) saved[$"{schema}|{key}"] = val.Trim();
+        }
+        if (saved.Count == 0) { Console.WriteLine("[SHORTCUTS] gsettings not available (not GNOME?). Nothing blocked."); return; }
+
+        Directory.CreateDirectory(Path.GetDirectoryName(shortcutBackupPath)!);
+        File.WriteAllText(shortcutBackupPath, JsonSerializer.Serialize(saved));   // so they can be restored even after a crash
+        foreach (var kv in saved)
+        {
+            var parts = kv.Key.Split('|');
+            RunTool("gsettings", "set", parts[0], parts[1], kv.Value.StartsWith("'") ? "''" : "@as []");
+        }
+        shortcutsBlocked = true;
+        Console.WriteLine($"[SHORTCUTS] {saved.Count} shortcuts switched off while locked.");
+    }
+    catch (Exception ex) { Console.WriteLine($"[SHORTCUTS ERROR] {ex.Message}"); }
+}
+
+void RestoreShortcuts()
+{
+    try
+    {
+        if (!OperatingSystem.IsLinux() || !File.Exists(shortcutBackupPath)) return;
+        var saved = JsonSerializer.Deserialize<Dictionary<string, string>>(File.ReadAllText(shortcutBackupPath));
+        if (saved != null)
+            foreach (var kv in saved)
+            {
+                var parts = kv.Key.Split('|');
+                RunTool("gsettings", "set", parts[0], parts[1], kv.Value);
+            }
+        File.Delete(shortcutBackupPath);
+        shortcutsBlocked = false;
+        Console.WriteLine("[SHORTCUTS] Shortcuts restored.");
+    }
+    catch (Exception ex) { Console.WriteLine($"[SHORTCUTS ERROR] {ex.Message}"); }
 }
 
 app.MapGet("/api/user", () => new { name = Environment.UserName });
@@ -398,7 +482,7 @@ app.Lifetime.ApplicationStopping.Register(() =>
     shuttingDown = true;
     watchdog?.Dispose();
     Logout("Server stopped");
-    if (OperatingSystem.IsLinux()) StopKiosk();
+    if (OperatingSystem.IsLinux()) { StopKiosk(); RestoreShortcuts(); }
     // Also close the OTP popup app
     if (OperatingSystem.IsWindows())
         try { foreach (var pr in Process.GetProcessesByName("OTPwindow")) pr.Kill(); } catch { }
@@ -440,8 +524,9 @@ app.Lifetime.ApplicationStarted.Register(() =>
     if (OperatingSystem.IsLinux())
     {
         Log("SERVER_STARTED", $"OS={RuntimeInformation.OSDescription} LOCKMODE={lockMode}");
+        RestoreShortcuts();   // in case an earlier run ended without restoring
         StartKiosk();
-        if (lockMode) watchdog = new System.Threading.Timer(_ => KioskWatchdog(), null, 3000, 2000);
+        if (lockMode) watchdog = new System.Threading.Timer(_ => KioskWatchdog(), null, 2000, 1000);
         return;
     }
     StartPopup();

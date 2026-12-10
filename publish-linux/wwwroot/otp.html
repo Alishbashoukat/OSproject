@@ -110,6 +110,7 @@
     </div>
     <script>
         // @ts-nocheck
+
         function el(id) { return document.getElementById(id); }
         async function post(url, body) {
             const r = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
@@ -132,7 +133,6 @@
             el("msg").className = d.success ? "msg ok" : "msg";
             el("msg").textContent = d.success ? "A new code has been sent to your email." : (d.message || "Could not send the code.");
         };
-        // Agar lock dobara lag gaya (jaise logout), login page par wapas jao
         setInterval(async () => {
             try {
                 const s = await (await fetch("/api/status")).json();
